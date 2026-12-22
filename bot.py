@@ -1,17 +1,48 @@
-# Obtain a NEW token from @BotFather; do not share the token.
-BOT_TOKEN=
-# Your Telegram numeric ID, or several IDs separated by commas.
-ALLOWED_USER_IDS=
-WX_MODEL=gfs_seamless
-# Optional custom path if Tesseract is not installed at the standard Windows location:
-# TESSERACT_CMD=C:\Program Files\Tesseract-OCR\tesseract.exe
-# Public bot. Keep owner Telegram numeric ID in ALLOWED_USER_IDS.
-ALLOW_PUBLIC=false
-# On Bothost this is set automatically:
-# DATA_DIR=/app/data
+from __future__ import annotations
 
-# Portal: enable ONLY with company approval; separate list of approved Telegram IDs.
-PORTAL_ENABLED=false
-PORTAL_ALLOWED_USER_IDS=
-# Generate locally, put only in host secrets. Never commit your real key.
-PORTAL_SESSION_KEY=
+import asyncio
+import csv
+import io
+import logging
+import os
+import re
+import time
+import tempfile
+import shutil
+import secrets
+import threading
+from datetime import date, datetime, timedelta, timezone
+from pathlib import Path
+from typing import Any
+
+from dotenv import load_dotenv
+from telegram import (
+    InlineKeyboardButton,
+    InlineKeyboardMarkup,
+    InputMediaPhoto,
+    Update,
+)
+from telegram.ext import (
+    Application,
+    CallbackQueryHandler,
+    CommandHandler,
+    ContextTypes,
+    MessageHandler,
+    TypeHandler,
+    ApplicationHandlerStop,
+    filters,
+)
+
+load_dotenv()
+
+import route_db
+import wx_core
+import abuse_guard
+import ofp_text
+import portal_ofp
+import portal_sessions
+
+try:
+    import route_map
+except Exception:
+    route_map = None
