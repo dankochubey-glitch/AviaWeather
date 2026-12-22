@@ -21,6 +21,8 @@ from telegram import (
     InlineKeyboardButton,
     InlineKeyboardMarkup,
     InputMediaPhoto,
+    ReplyKeyboardMarkup,
+    ReplyKeyboardRemove,
     Update,
 )
 from telegram.ext import (
@@ -82,7 +84,7 @@ MAX_IMAGE_BYTES = 12 * 1024 * 1024
 MAX_IMAGE_PIXELS = 24_000_000
 PHOTO_STATES: dict[int, dict[str, Any]] = {}
 FLOOD_GATE = abuse_guard.FloodGate()
-BOT_VERSION = "2026.12-portal2"
+BOT_VERSION = "2026.12-portal3"
 CUSTOM_LOCK = threading.Lock()
 # In-memory, bounded, per-user diagnostic exports. No extra meteo requests.
 WIND_REPORTS: dict[tuple[int,str],tuple[float,str,bytes]] = {}
@@ -1098,6 +1100,17 @@ PORTAL_ALLOWED_USERS = {int(x) for x in os.getenv("PORTAL_ALLOWED_USER_IDS", "")
 PORTAL_FLOW: dict[int, dict[str, Any]] = {}
 PORTAL_FLOW_TTL = 300
 PORTAL_LOCK = asyncio.Semaphore(1)
+PORTAL_REFRESH_ENABLED = os.getenv("PORTAL_REFRESH_ENABLED", "true").lower() in {"1", "true", "yes"}
+PORTAL_REFRESH_INTERVAL = 15 * 60
+PORTAL_REFRESH_DUE: dict[int, float] = {}
+PORTAL_REFRESH_BATCH = 3
+
+MENU_LOGIN = "🔐 Войти на портал"
+MENU_FLIGHT = "🔎 Найти рейс"
+MENU_LOGOUT = "🚪 Выйти из портала"
+MENU_ROUTES = "📂 Мои маршруты"
+MENU_HELP = "❓ Помощь"
+MENU_ACTIONS = {MENU_LOGIN, MENU_FLIGHT, MENU_LOGOUT, MENU_ROUTES, MENU_HELP}
 
 
 def _portal_allowed(uid):
@@ -1151,24 +1164,125 @@ def _portal_lookup_session(cookies, flight, day):
         return parsed, client.export_session()
 
 
-async def _portal_reply_menu(update, *, query=None):
+def _portal_touch(uid, *, reset=False):
+    """Schedule an already authorized session, not a new sign-in."""
+    if not PORTAL_REFRESH_ENABLED or not _portal_allowed(uid):
+        return
+    due = time.monotonic() + PORTAL_REFRESH_INTERVAL
+    if reset or uid not in PORTAL_REFRESH_DUE:
+        PORTAL_REFRESH_DUE[uid] = due
+
+
+def _portal_refresh_session(cookies):
+    with portal_ofp.PortalClient() as client:
+        client.restore_session(cookies)
+        client.verify_access()
+        return client.export_session()
+
+
+async def _portal_refresh_tick():
+    # Only sessions explicitly opened/used in this process are scheduled.
+    if not PORTAL_ENABLED or not PORTAL_REFRESH_ENABLED:
+        return
+    now = time.monotonic()
+    for uid in list(PORTAL_REFRESH_DUE):
+        if not _portal_allowed(uid):
+            PORTAL_REFRESH_DUE.pop(uid, None)
+    ready = sorted((due, uid) for uid,due in PORTAL_REFRESH_DUE.items() if due <= now)
+    for due, uid in ready[:PORTAL_REFRESH_BATCH]:
+        if PORTAL_LOCK.locked():
+            break  # user requests take priority
+        async with PORTAL_LOCK:
+            if PORTAL_REFRESH_DUE.get(uid) != due or not _portal_allowed(uid):
+                continue
+            try:
+                vault = _portal_vault()
+                current = await asyncio.to_thread(vault.load, uid)
+                if not current:
+                    PORTAL_REFRESH_DUE.pop(uid, None)
+                    continue
+                cookies, expiry = current
+                refreshed = await asyncio.to_thread(_portal_refresh_session, cookies)
+                # Retain original local expiry; do not extend the 8 hour window.
+                if expiry <= time.time():
+                    await asyncio.to_thread(vault.delete, uid)
+                    PORTAL_REFRESH_DUE.pop(uid, None)
+                    continue
+                await asyncio.to_thread(vault.save, uid, refreshed, expires=expiry)
+                _portal_touch(uid, reset=True)
+                logger.info("Портал: активная сессия обновлена")
+            except portal_ofp.PortalAuthError:
+                PORTAL_REFRESH_DUE.pop(uid, None)
+                try:
+                    await asyncio.to_thread(_portal_vault().delete, uid)
+                except Exception as exc:
+                    _log_portal_failure("удаление сессии", "фоновое обновление", exc)
+                logger.info("Портал: фоновое обновление завершено, требуется повторный вход")
+            except Exception as exc:
+                # Do not keep retrying a failed/rejected request. A user's
+                # subsequent explicit portal action can schedule a new check.
+                PORTAL_REFRESH_DUE.pop(uid, None)
+                _log_portal_failure("фоновое обновление", "проверка сессии", exc)
+
+
+async def _portal_refresh_loop():
+    while True:
+        await asyncio.sleep(30)
+        try:
+            await _portal_refresh_tick()
+        except Exception as exc:
+            _log_portal_failure("фоновое обновление", "планировщик", exc)
+
+
+async def _portal_post_init(app):
+    if PORTAL_ENABLED and PORTAL_REFRESH_ENABLED:
+        app.bot_data["_portal_refresh_task"] = asyncio.create_task(_portal_refresh_loop())
+
+
+async def _portal_post_stop(app):
+    task = app.bot_data.pop("_portal_refresh_task", None)
+    if task:
+        task.cancel()
+        try:
+            await task
+        except asyncio.CancelledError:
+            pass
+
+
+def _main_keyboard(uid, signed_in=False):
+    rows = []
+    if _portal_allowed(uid):
+        rows.append([MENU_FLIGHT if signed_in else MENU_LOGIN])
+    rows.append([MENU_ROUTES, MENU_HELP])
+    if _portal_allowed(uid) and signed_in:
+        rows.append([MENU_LOGOUT])
+    return ReplyKeyboardMarkup(rows, resize_keyboard=True, is_persistent=True,
+                               input_field_placeholder="Выбери действие или введи параметры")
+
+
+async def _portal_reply_menu(update, *, query=None, start=False):
     uid = update.effective_user.id
     msg = update.effective_message
     if not _portal_allowed(uid):
-        await msg.reply_text("Вход на корпоративный портал пока доступен только допущенным сотрудникам. Обычная погода работает как раньше.")
+        text = ("Привет! AviaWeather — погода по маршруту.\n"
+                "Отправь разрешённый OFP, скриншоты маршрута или открой сохранённые маршруты."
+                if start else "Портал доступен только допущенным сотрудникам. Обычная погода работает как раньше.")
+        await msg.reply_text(text, reply_markup=_main_keyboard(uid))
         return
     try:
         current = await asyncio.to_thread(_portal_vault().load, uid)
-    except Exception:
-        await msg.reply_text("Хранилище сессий портала не настроено. Обратись к администратору бота.")
+    except Exception as exc:
+        _log_portal_failure("меню", "загрузка сессии", exc)
+        await msg.reply_text("Хранилище сессий временно недоступно. Попробуй позже.",
+                             reply_markup=_main_keyboard(uid))
         return
     if current:
-        kb = InlineKeyboardMarkup([[InlineKeyboardButton("🔎 Найти рейс", callback_data="portal:flight")],
-                                   [InlineKeyboardButton("Выйти из бота (портал)", callback_data="portal:logout")]])
-        await msg.reply_text("Сессия портала сохранена. Найди рейс или заверши её.", reply_markup=kb)
+        _portal_touch(uid)
+        text = "Привет! Ты авторизован на портале. Выбери «Найти рейс»." if start else "Ты авторизован на портале. Выбери «Найти рейс»."
     else:
-        kb = InlineKeyboardMarkup([[InlineKeyboardButton("🔐 Войти на портал", callback_data="portal:login")]])
-        await msg.reply_text("Для поиска OFP нужна твоя собственная учётная запись портала.", reply_markup=kb)
+        PORTAL_REFRESH_DUE.pop(uid, None)
+        text = "Привет! Войди на портал, чтобы найти рейс." if start else "Войди на портал, чтобы найти рейс."
+    await msg.reply_text(text, reply_markup=_main_keyboard(uid, bool(current)))
 
 
 async def cmd_portal(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -1182,11 +1296,15 @@ async def _portal_logout(update: Update):
     _portal_clear(uid)
     try:
         # Even if the employee is no longer allowed, they may remove their session.
-        await asyncio.to_thread(_portal_vault().delete, uid)
+        async with PORTAL_LOCK:
+            await asyncio.to_thread(_portal_vault().delete, uid)
+            PORTAL_REFRESH_DUE.pop(uid, None)
     except Exception:
         await update.effective_message.reply_text("Не удалось удалить локальную сессию. Обратись к администратору.")
         return
-    await update.effective_message.reply_text("Сохранённая сессия удалена. Для нового поиска потребуется вход. Сессии на самом портале бот не отзывает.")
+    await update.effective_message.reply_text(
+        "Сессия удалена из бота. Для нового поиска войди заново. Сессии на самом портале бот не отзывает.",
+        reply_markup=_main_keyboard(uid))
 
 
 async def cmd_portal_logout(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -1201,25 +1319,51 @@ async def _portal_begin_flight(update):
         return
     try:
         current = await asyncio.to_thread(_portal_vault().load, uid)
-    except Exception:
+    except Exception as exc:
+        _log_portal_failure("поиск", "загрузка сессии", exc)
         await update.effective_message.reply_text("Хранилище сессий портала временно недоступно.")
         return
     if not current:
         await _portal_reply_menu(update)
         return
+    # Explicitly starting a new lookup cancels only the old unconfirmed preview.
+    PENDING_ROUTE_CONFIRM.pop(uid, None)
+    _portal_touch(uid)
     _portal_stage(uid, "flight")
     await update.effective_message.reply_text(
-        "Введи номер рейса, например 6029, A46029 или AZO6029. "
-        "По умолчанию — сегодня UTC; можно добавить дату, если она есть в загруженном суточном плане. /cancel — отмена."
-    )
+        "Введи номер рейса, например 6029. По умолчанию — сегодня UTC. "
+        "Можно добавить дату: 6029 22.12.2026.",
+        reply_markup=_main_keyboard(uid, True))
+
+
+async def _allow_portal_lookup(update):
+    """Separate modest query budget so an OCR album does not block flight lookup."""
+    uid = update.effective_user.id
+    try:
+        delay = await asyncio.to_thread(abuse_guard.reserve, _quota_path(),
+            [(f"portal_lookup:{uid}", 1, ((10, 2), (3600, 12), (86400, 30))),
+             ("portal_lookup:all", 1, ((60, 10), (3600, 60), (86400, 200)))])
+    except Exception as exc:
+        _log_portal_failure("поиск", "проверка лимита", exc)
+        await update.effective_message.reply_text("Не удалось проверить лимит поиска. Попробуй позже.")
+        return False
+    if delay:
+        if FLOOD_GATE.allow_warning(uid):
+            wait = f"{delay} сек." if delay < 60 else f"{(delay + 59)//60} мин."
+            await update.effective_message.reply_text(f"Лимит поиска рейсов. Повтори через {wait}")
+        return False
+    return True
 
 
 async def _portal_fetch(update, raw: str):
     uid = update.effective_user.id
     msg = update.effective_message
     if not _portal_allowed(uid):
+        _portal_clear(uid)
         await _portal_reply_menu(update)
         return
+    # Remain in the search flow until a preview is actually produced.
+    _portal_stage(uid, "flight")
     parts = raw.split()
     try:
         if not 1 <= len(parts) <= 2:
@@ -1229,43 +1373,57 @@ async def _portal_fetch(update, raw: str):
         if day is None:
             raise ValueError()
     except (ValueError, portal_ofp.PortalSelectionError):
-        await msg.reply_text("Формат: 6029 или A46029 22.12.2026. Попробуй ещё раз.")
+        await msg.reply_text("Формат: 6029 или A46029 22.12.2026. Введи номер ещё раз.",
+                             reply_markup=_main_keyboard(uid, True))
         return
-    _portal_clear(uid)
     if uid in PHOTO_STATES:
         await msg.reply_text("Дождись завершения обработки предыдущего альбома.")
         return
-    try:
-        current = await asyncio.to_thread(_portal_vault().load, uid)
-    except Exception:
-        await msg.reply_text("Хранилище сессий портала временно недоступно.")
-        return
-    if not current:
-        await _portal_reply_menu(update)
-        return
-    if not await _allow_expensive(update, "album"):
+    PENDING_ROUTE_CONFIRM.pop(uid, None)
+    if not await _allow_portal_lookup(update):
         return
     status = await msg.reply_text(f"Ищу {flight} на {day:%d.%m.%Y} и загружаю OFP…")
-    phase = "загрузка PDF"
+    phase = "загрузка сессии"
     try:
-        cookies, expiry = current
+        # Keep load, request, update together so refresh/logout never races with
+        # a request that rotates session cookies.
         async with PORTAL_LOCK:
+            vault = _portal_vault()
+            current = await asyncio.to_thread(vault.load, uid)
+            if not current:
+                raise portal_ofp.PortalAuthError("Сессия портала закончилась.")
+            cookies, expiry = current
+            phase = "загрузка PDF"
             parsed, new_cookies = await asyncio.to_thread(_portal_lookup_session, cookies, flight, day)
-        # Rotation of cookies does not extend the local authorization window.
-        phase = "сохранение сессии"
-        await asyncio.to_thread(_portal_vault().save, uid, new_cookies, expires=expiry)
+            phase = "сохранение сессии"
+            if expiry <= time.time():
+                raise portal_ofp.PortalAuthError("Сессия портала закончилась.")
+            await asyncio.to_thread(vault.save, uid, new_cookies, expires=expiry)
+            _portal_touch(uid, reset=True)
         phase = "предпросмотр маршрута"
         async with OCR_LIMIT:
             await _preview_ofp_payload(update, parsed, status, source="Портал")
+        if _get_pending(uid):
+            _portal_clear(uid)
+        else:
+            await msg.reply_text("План не удалось подготовить. Введи другой номер рейса.",
+                                 reply_markup=_main_keyboard(uid, True))
     except portal_ofp.PortalAuthError as exc:
-        await asyncio.to_thread(_portal_vault().delete, uid)
-        await status.edit_text(f"{exc} Открой /portal для повторного входа.")
+        _portal_clear(uid)
+        async with PORTAL_LOCK:
+            PORTAL_REFRESH_DUE.pop(uid, None)
+            try:
+                await asyncio.to_thread(_portal_vault().delete, uid)
+            except Exception as error:
+                _log_portal_failure("удаление сессии", phase, error)
+        await status.edit_text(f"{exc} Потребуется повторный вход.")
+        await _portal_reply_menu(update)
     except (portal_ofp.PortalError, portal_ofp.PortalSelectionError, ofp_text.OFPError) as exc:
         _log_portal_failure("импорт", phase, exc)
-        await status.edit_text(f"Маршрут не сохранён. {exc}")
+        await status.edit_text(f"Маршрут не сохранён. {exc}\nВведи другой номер рейса или попробуй снова.")
     except Exception as exc:
         _log_portal_failure("импорт", phase, exc)
-        await status.edit_text("Не удалось загрузить OFP. Попробуй позже или пришли PDF вручную.")
+        await status.edit_text("Не удалось загрузить OFP. Введи другой номер рейса или пришли PDF вручную.")
 
 
 async def cmd_flight(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -1290,7 +1448,8 @@ async def _portal_auth_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return
     if time.monotonic() > entry["until"] or not _portal_allowed(uid):
         _portal_clear(uid)
-        return
+        await _portal_reply_menu(update)
+        raise ApplicationHandlerStop
     raw = msg.text
     if raw.strip().lower().split("@", 1)[0] in {"/cancel", "/portal", "/portal_logout", "/start", "/flight"}:
         _portal_clear(uid)
@@ -1307,11 +1466,11 @@ async def _portal_auth_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
             raise RuntimeError("delete failed")
     except Exception:
         _portal_clear(uid)
-        await msg.reply_text("Не получилось удалить сообщение. Вход отменён. Удали сообщение вручную и открой /portal заново.")
+        await msg.reply_text("Не получилось удалить сообщение. Вход отменён. Удали сообщение вручную и открой /portal заново.", reply_markup=_main_keyboard(uid))
         raise ApplicationHandlerStop
     if len(raw) > 256 or not raw.strip() or "\n" in raw or "\r" in raw:
         _portal_clear(uid)
-        await msg.reply_text("Недопустимый формат. Вход отменён. Открой /portal заново.")
+        await msg.reply_text("Недопустимый формат. Вход отменён. Открой /portal заново.", reply_markup=_main_keyboard(uid))
         raise ApplicationHandlerStop
     if stage == "username":
         _portal_stage(uid, "password", username=raw.strip())
@@ -1327,15 +1486,17 @@ async def _portal_auth_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
              ("portal_login:all", 1, ((60, 3), (3600, 20), (86400, 80)))])
         if delay:
             await status.edit_text(f"Лимит попыток входа. Повтори через {max(1, (delay + 59)//60)} мин.")
+            await _portal_reply_menu(update)
             raise ApplicationHandlerStop
         phase = "открытие хранилища"
         vault = _portal_vault()
         phase = "вход и проверка доступа"
         async with PORTAL_LOCK:
             cookies = await asyncio.to_thread(_portal_login_session, entry["username"], raw)
-        # The cookie vault does not accept or persist the original credentials.
-        phase = "сохранение сессии"
-        await asyncio.to_thread(vault.save, uid, cookies)
+            # Cookie rotation and login are mutually exclusive.
+            phase = "сохранение сессии"
+            await asyncio.to_thread(vault.save, uid, cookies)
+            _portal_touch(uid, reset=True)
         phase = "ответ в Telegram"
         await status.edit_text("Вход выполнен. Сессия запомнена на срок до 8 часов (портал может завершить её раньше).")
         await _portal_begin_flight(update)
@@ -1345,9 +1506,11 @@ async def _portal_auth_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
     except (portal_ofp.PortalError, portal_ofp.PortalSelectionError) as exc:
         _log_portal_failure("авторизация", phase, exc)
         await status.edit_text(f"{exc} Для повторного входа открой /portal.")
+        await _portal_reply_menu(update)
     except Exception as exc:
         _log_portal_failure("авторизация", phase, exc)
         await status.edit_text(f"Вход не выполнен. Этап: {phase}. Подробности в журнале бота.")
+        await _portal_reply_menu(update)
     finally:
         entry.pop("username", None)
         raw = ""
@@ -1372,14 +1535,7 @@ async def _portal_callback(update):
     elif data == "portal:flight":
         await _portal_begin_flight(update)
     elif data == "portal:login":
-        _portal_clear(uid)
-        await update.effective_message.reply_text(
-            "Используй только свою учётную запись и только если компания разрешает вход через этого бота. "
-            "Telegram-чат с ботом не является секретным чатом: оператор хостинга и сервер обрабатывают сообщения; удаление не гарантирует конфиденциальность. "
-            "Бот удаляет сообщения и хранит только зашифрованную сессию, не пароль. "
-            "Если такой способ не согласован — нажми «Отмена» и пришли разрешённый OFP вручную.",
-            reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("Понимаю, продолжить", callback_data="portal:consent")],
-                                               [InlineKeyboardButton("Отмена", callback_data="portal:menu")]]))
+        await _portal_show_consent(update)
     elif data == "portal:consent":
         # Verify the key before asking for any credential data.
         try:
@@ -1388,13 +1544,37 @@ async def _portal_callback(update):
             await update.effective_message.reply_text("Ключ шифрования сессий не настроен. Обратись к администратору.")
             return
         _portal_stage(uid, "username")
-        await update.effective_message.reply_text("Введи логин от портала. /cancel — отмена. Время на ввод — 5 минут.")
+        await update.effective_message.reply_text("Введи логин от портала. /cancel — отмена. Время на ввод — 5 минут.", reply_markup=ReplyKeyboardRemove())
 
+
+
+async def _portal_show_consent(update):
+    uid = update.effective_user.id
+    _portal_clear(uid)
+    if not _portal_allowed(uid):
+        await _portal_reply_menu(update)
+        return
+    await update.effective_message.reply_text(
+        "Используй только свою учётную запись и только если компания разрешает вход через этого бота. "
+        "Логин и пароль проходят через Telegram и сервер; удаление сообщений не гарантирует конфиденциальность. "
+        "Бот сохраняет только зашифрованную сессию, не пароль. "
+        "Если такой способ не согласован — нажми «Отмена».",
+        reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("Понимаю, продолжить", callback_data="portal:consent")],
+                                           [InlineKeyboardButton("Отмена", callback_data="portal:menu")]]))
 
 
 async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     if not _is_allowed(update.effective_user.id if update.effective_user else None):
         return
+    _portal_clear(update.effective_user.id)
+    await _portal_reply_menu(update, start=True)
+
+
+async def cmd_help(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if not _is_allowed(update.effective_user.id if update.effective_user else None):
+        return
+    had_portal = update.effective_user.id in PORTAL_FLOW
+    _portal_clear(update.effective_user.id)
     text = (
         "Привет! Я строю справочный прогноз погоды по маршруту.\n\n"
         "1. Пришли одним альбомом скриншоты маршрута SkyBAG с координатами. "
@@ -1412,13 +1592,15 @@ async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         "Прогноз рассчитывается на время пролёта точек. "
         "Справочный инструмент, не заменяет официальное метеообеспечение."
     )
-    kb = InlineKeyboardMarkup([[InlineKeyboardButton("✈️ Найти рейс на портале", callback_data="portal:menu")]])
-    await update.effective_message.reply_text(text + "\n\n/portal — индивидуальный вход на портал, /flight — поиск рейса.", reply_markup=kb if PORTAL_ENABLED else None)
+    await update.effective_message.reply_text(text + "\n\n/portal — меню портала, /flight — поиск рейса.")
+    if had_portal:
+        await _portal_reply_menu(update)
 
 
 async def cmd_routes(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     if not _is_allowed(update.effective_user.id if update.effective_user else None):
         return
+    _portal_clear(update.effective_user.id)
     items = await asyncio.to_thread(route_db.list_routes, db_path=_user_db_path(update.effective_user.id))
     qf = " ".join(context.args).strip() if context.args else ""
     text, kb = _build_routes_list_message(items, page=0, query_filter=qf)
@@ -1429,6 +1611,7 @@ async def cmd_date(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     user = update.effective_user
     if not user or not _is_allowed(user.id):
         return
+    _portal_clear(user.id)
     sess = _get_session(user.id)
     cur_date = _parse_iso_date(sess.get("dep_date")) if sess else _today_utc()
 
@@ -1500,10 +1683,12 @@ async def cmd_cancel(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
         state["cancelled"]=True
     had_pending = PENDING_ROUTE_CONFIRM.pop(user.id, None) is not None
     had_sess = USER_SESSIONS.pop(user.id, None) is not None
-    if had_pending or had_sess or state or had_portal:
-        await update.effective_message.reply_text("Сбросил ожидание маршрута и текущую сессию.")
+    if had_portal:
+        await _portal_reply_menu(update)
+    elif had_pending or had_sess or state:
+        await update.effective_message.reply_text("Сбросил ожидание маршрута и текущий выбор.")
     else:
-        await update.effective_message.reply_text("Активных ожиданий нет.")
+        await _portal_reply_menu(update)
 
 
 async def _refresh_callback_card(query, sess: dict[str, Any]) -> None:
@@ -1847,6 +2032,53 @@ async def _apply_saved_route(
         alt_c=alt_c,
         status_msg=status_msg,
     )
+
+
+async def _dispatch_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """One route for each text message. Never fall through after portal input."""
+    user = update.effective_user
+    msg = update.effective_message
+    if not user or not msg or not _is_allowed(user.id):
+        return
+    uid = user.id
+    text = (msg.text or "").strip()
+    if text in MENU_ACTIONS:
+        _portal_clear(uid)
+        if text == MENU_LOGIN:
+            await _portal_show_consent(update)
+        elif text == MENU_FLIGHT:
+            await _portal_begin_flight(update)
+        elif text == MENU_LOGOUT:
+            await _portal_logout(update)
+        elif text == MENU_ROUTES:
+            await cmd_routes(update, context)
+        elif text == MENU_HELP:
+            await cmd_help(update, context)
+        return
+    if uid in PORTAL_FLOW:
+        stage = PORTAL_FLOW[uid].get("stage")
+        try:
+            await _portal_auth_text(update, context)
+        except ApplicationHandlerStop:
+            pass
+        except Exception as exc:
+            _log_portal_failure("ввод", stage or "неизвестно", exc)
+            if stage == "flight":
+                _portal_stage(uid, "flight")
+                await msg.reply_text("Не удалось обработать запрос. Введи номер рейса снова.",
+                                     reply_markup=_main_keyboard(uid, True))
+            else:
+                _portal_clear(uid)
+                await msg.reply_text("Вход прерван. Открой /portal для повторного входа.",
+                                     reply_markup=_main_keyboard(uid))
+        return
+    # Explicit airline prefixes cannot be confused with UTC times. Four-digit
+    # numbers still mean weather time unless the user chose Find flight.
+    if _portal_allowed(uid) and re.fullmatch(r"(?:A4|AZO)\d{1,5}(?:\s+\d{2}\.\d{2}(?:\.\d{4})?)?", text, re.I):
+        await _portal_fetch(update, text)
+        return
+    if not text.startswith("/"):
+        await handle_text(update, context)
 
 
 async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -2564,16 +2796,18 @@ def main() -> None:
             logger.info("Tesseract OCR %s", ocr_parser.pytesseract.get_tesseract_version())
         except Exception:
             logger.warning("Tesseract not found. Install tesseract-ocr and English language data.")
-    app = Application.builder().token(BOT_TOKEN).build()
+    app = (Application.builder().token(BOT_TOKEN)
+           .post_init(_portal_post_init).post_stop(_portal_post_stop)
+           .post_shutdown(_portal_post_stop).build())
     async def on_error(update, context):
         logger.error("Ошибка обработки Telegram: %s",type(context.error).__name__)
     app.add_error_handler(on_error)
     app.add_handler(TypeHandler(Update, _anti_flood), group=-2)
-    app.add_handler(MessageHandler(filters.ChatType.PRIVATE & filters.TEXT, _portal_auth_text), group=-1)
     app.add_handler(CommandHandler("portal", cmd_portal, filters=filters.ChatType.PRIVATE))
     app.add_handler(CommandHandler("portal_logout", cmd_portal_logout, filters=filters.ChatType.PRIVATE))
     app.add_handler(CommandHandler("flight", cmd_flight, filters=filters.ChatType.PRIVATE))
     app.add_handler(CommandHandler("start", cmd_start,filters=filters.ChatType.PRIVATE))
+    app.add_handler(CommandHandler("help", cmd_help,filters=filters.ChatType.PRIVATE))
     app.add_handler(CommandHandler("routes", cmd_routes,filters=filters.ChatType.PRIVATE))
     app.add_handler(CommandHandler("date", cmd_date,filters=filters.ChatType.PRIVATE))
     app.add_handler(CommandHandler("delroute", cmd_delroute,filters=filters.ChatType.PRIVATE))
@@ -2581,7 +2815,7 @@ def main() -> None:
     app.add_handler(CallbackQueryHandler(handle_callback))
     app.add_handler(MessageHandler(filters.ChatType.PRIVATE & (filters.Document.PDF | filters.Document.FileExtension("txt") | filters.Document.FileExtension("pdf")), handle_ofp_document))
     app.add_handler(MessageHandler(filters.ChatType.PRIVATE & (filters.PHOTO | filters.Document.IMAGE), handle_photo))
-    app.add_handler(MessageHandler(filters.ChatType.PRIVATE & filters.TEXT & ~filters.COMMAND, handle_text))
+    app.add_handler(MessageHandler(filters.ChatType.PRIVATE & filters.TEXT, _dispatch_text))
     logger.info("AviaWeather %s | DATA_DIR=%s | anti-flood enabled", BOT_VERSION, os.getenv("DATA_DIR") or BASE_DIR)
     logger.info(
         "Бот запущен (доступ открыт: %s). Ожидание сообщений...",
