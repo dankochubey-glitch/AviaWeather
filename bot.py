@@ -11,6 +11,7 @@ import tempfile
 import shutil
 import secrets
 import threading
+import traceback
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
@@ -81,7 +82,7 @@ MAX_IMAGE_BYTES = 12 * 1024 * 1024
 MAX_IMAGE_PIXELS = 24_000_000
 PHOTO_STATES: dict[int, dict[str, Any]] = {}
 FLOOD_GATE = abuse_guard.FloodGate()
-BOT_VERSION = "2026.12-portal1"
+BOT_VERSION = "2026.12-portal2"
 CUSTOM_LOCK = threading.Lock()
 # In-memory, bounded, per-user diagnostic exports. No extra meteo requests.
 WIND_REPORTS: dict[tuple[int,str],tuple[float,str,bytes]] = {}
@@ -1128,9 +1129,19 @@ def _portal_stage(uid, kind, **kwargs):
 
 def _portal_login_session(login, password):
     with portal_ofp.PortalClient() as client:
+        logger.info("Портал: запрос формы и отправка авторизации")
         client.login(login, password)
+        logger.info("Портал: проверка доступа к суточному плану")
         client.verify_access()
         return client.export_session()
+
+
+def _log_portal_failure(operation, phase, exc):
+    """Diagnostic stack locations only: never write exception text, locals, or HTTP data."""
+    frames = traceback.extract_tb(exc.__traceback__)[-8:]
+    where = " > ".join(f"{Path(frame.filename).name}:{frame.lineno}:{frame.name}" for frame in frames)
+    logger.error("Портал: %s | этап=%s | тип=%s | стек=%s",
+                 operation, phase, type(exc).__name__, where or "-")
 
 
 def _portal_lookup_session(cookies, flight, day):
@@ -1235,21 +1246,25 @@ async def _portal_fetch(update, raw: str):
     if not await _allow_expensive(update, "album"):
         return
     status = await msg.reply_text(f"Ищу {flight} на {day:%d.%m.%Y} и загружаю OFP…")
+    phase = "загрузка PDF"
     try:
         cookies, expiry = current
         async with PORTAL_LOCK:
             parsed, new_cookies = await asyncio.to_thread(_portal_lookup_session, cookies, flight, day)
         # Rotation of cookies does not extend the local authorization window.
+        phase = "сохранение сессии"
         await asyncio.to_thread(_portal_vault().save, uid, new_cookies, expires=expiry)
+        phase = "предпросмотр маршрута"
         async with OCR_LIMIT:
             await _preview_ofp_payload(update, parsed, status, source="Портал")
     except portal_ofp.PortalAuthError as exc:
         await asyncio.to_thread(_portal_vault().delete, uid)
         await status.edit_text(f"{exc} Открой /portal для повторного входа.")
     except (portal_ofp.PortalError, portal_ofp.PortalSelectionError, ofp_text.OFPError) as exc:
+        _log_portal_failure("импорт", phase, exc)
         await status.edit_text(f"Маршрут не сохранён. {exc}")
-    except Exception:
-        logger.error("Ошибка импорта портала (без содержимого и данных доступа).")
+    except Exception as exc:
+        _log_portal_failure("импорт", phase, exc)
         await status.edit_text("Не удалось загрузить OFP. Попробуй позже или пришли PDF вручную.")
 
 
@@ -1304,6 +1319,7 @@ async def _portal_auth_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
         raise ApplicationHandlerStop
     _portal_clear(uid)
     status = await msg.reply_text("Проверяю вход на портал…")
+    phase = "проверка лимита"
     try:
         # Separate durable quota for actual login attempts; no automatic retry.
         delay = await asyncio.to_thread(abuse_guard.reserve, _quota_path(),
@@ -1312,18 +1328,26 @@ async def _portal_auth_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
         if delay:
             await status.edit_text(f"Лимит попыток входа. Повтори через {max(1, (delay + 59)//60)} мин.")
             raise ApplicationHandlerStop
+        phase = "открытие хранилища"
         vault = _portal_vault()
+        phase = "вход и проверка доступа"
         async with PORTAL_LOCK:
             cookies = await asyncio.to_thread(_portal_login_session, entry["username"], raw)
         # The cookie vault does not accept or persist the original credentials.
+        phase = "сохранение сессии"
         await asyncio.to_thread(vault.save, uid, cookies)
+        phase = "ответ в Telegram"
         await status.edit_text("Вход выполнен. Сессия запомнена на срок до 8 часов (портал может завершить её раньше).")
         await _portal_begin_flight(update)
+    except ApplicationHandlerStop:
+        # A quota refusal is expected control flow, not an authorization error.
+        raise
     except (portal_ofp.PortalError, portal_ofp.PortalSelectionError) as exc:
+        _log_portal_failure("авторизация", phase, exc)
         await status.edit_text(f"{exc} Для повторного входа открой /portal.")
-    except Exception:
-        logger.error("Ошибка авторизации портала (без данных доступа).")
-        await status.edit_text("Вход не выполнен. Проверь настройки или попробуй позже.")
+    except Exception as exc:
+        _log_portal_failure("авторизация", phase, exc)
+        await status.edit_text(f"Вход не выполнен. Этап: {phase}. Подробности в журнале бота.")
     finally:
         entry.pop("username", None)
         raw = ""
