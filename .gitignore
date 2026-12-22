@@ -1,0 +1,19 @@
+.env
+.venv/
+__pycache__/
+*.pyc
+*.log
+output_wx/
+tmp_uploads/
+*.tmp
+
+# Private route databases and persistent service data
+routes_db.json*
+custom_points.csv
+user_routes/
+data/
+backup/
+*.sqlite*
+*.db*
+.env.*
+!.env.example

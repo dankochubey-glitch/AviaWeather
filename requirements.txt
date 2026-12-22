@@ -1,0 +1,7 @@
+python-telegram-bot>=22,<23
+python-dotenv>=1,<2
+numpy>=2,<3
+requests>=2.32,<3
+matplotlib>=3.9,<4
+Pillow>=11,<14
+pytesseract>=0.3.13,<0.4

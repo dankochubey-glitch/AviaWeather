@@ -1,0 +1,16 @@
+.git
+.env
+.env.*
+.venv
+__pycache__
+**/__pycache__
+routes_db.json*
+custom_points.csv
+user_routes
+data
+backup
+*.sqlite*
+*.db*
+tmp_uploads
+output_wx
+tests
