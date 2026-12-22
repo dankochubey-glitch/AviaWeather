@@ -12,6 +12,9 @@ import shutil
 import secrets
 import threading
 import traceback
+import hashlib
+import sqlite3
+from contextlib import closing
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
@@ -84,7 +87,7 @@ MAX_IMAGE_BYTES = 12 * 1024 * 1024
 MAX_IMAGE_PIXELS = 24_000_000
 PHOTO_STATES: dict[int, dict[str, Any]] = {}
 FLOOD_GATE = abuse_guard.FloodGate()
-BOT_VERSION = "2026.12-portal3"
+BOT_VERSION = "2026.12-portal4"
 CUSTOM_LOCK = threading.Lock()
 # In-memory, bounded, per-user diagnostic exports. No extra meteo requests.
 WIND_REPORTS: dict[tuple[int,str],tuple[float,str,bytes]] = {}
@@ -1106,17 +1109,127 @@ PORTAL_REFRESH_DUE: dict[int, float] = {}
 PORTAL_REFRESH_BATCH = 3
 
 MENU_LOGIN = "🔐 Войти на портал"
+MENU_CONNECT = "🔐 Подключить портал"
 MENU_FLIGHT = "🔎 Найти рейс"
 MENU_LOGOUT = "🚪 Выйти из портала"
 MENU_ROUTES = "📂 Мои маршруты"
 MENU_HELP = "❓ Помощь"
-MENU_ACTIONS = {MENU_LOGIN, MENU_FLIGHT, MENU_LOGOUT, MENU_ROUTES, MENU_HELP}
+MENU_ACTIONS = {MENU_LOGIN, MENU_CONNECT, MENU_FLIGHT, MENU_LOGOUT, MENU_ROUTES, MENU_HELP}
+
+
+# Self-service employee enrollment via one-time administrator-issued links.
+# Never offer third-party credential collection to a random public visitor.
+PORTAL_ADMIN_IDS = {int(x) for x in os.getenv("PORTAL_ADMIN_IDS", "").split(",") if x.strip().isdigit()}
+if not PORTAL_ADMIN_IDS and len(ALLOWED_USERS) == 1:
+    PORTAL_ADMIN_IDS = set(ALLOWED_USERS)
+PORTAL_INVITE_TTL = 48 * 3600
+PORTAL_INVITE_MAX = 200
+PORTAL_GRANTS_MAX = 1000
+PORTAL_INVITE_RE = re.compile(r"pa_[A-Za-z0-9_-]{32}")
+
+
+def _portal_access_path():
+    return os.path.join(os.getenv("DATA_DIR") or BASE_DIR, "portal_access.sqlite3")
+
+
+def _portal_access_connect():
+    path = _portal_access_path()
+    os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
+    fd = os.open(path, os.O_CREAT | os.O_RDWR, 0o600)
+    os.close(fd)
+    if os.name == "posix":
+        os.chmod(path, 0o600)
+    conn = sqlite3.connect(path, timeout=3)
+    try:
+        conn.execute("CREATE TABLE IF NOT EXISTS portal_grants(uid INTEGER PRIMARY KEY, granted_at INTEGER NOT NULL, issued_by INTEGER NOT NULL)")
+        conn.execute("CREATE TABLE IF NOT EXISTS portal_invites(digest TEXT PRIMARY KEY, expires INTEGER NOT NULL, issued_by INTEGER NOT NULL)")
+        conn.commit()
+        return conn
+    except BaseException:
+        conn.close()
+        raise
+
+
+def _portal_admin(uid):
+    return bool(PORTAL_ENABLED and uid in PORTAL_ADMIN_IDS and _is_allowed(uid))
+
+
+def _portal_has_grant(uid):
+    if not os.path.exists(_portal_access_path()):
+        return False
+    try:
+        # No writes/schema creation for ordinary public traffic.
+        with closing(sqlite3.connect(_portal_access_path(), timeout=0.25)) as conn:
+            return conn.execute("SELECT 1 FROM portal_grants WHERE uid=?", (uid,)).fetchone() is not None
+    except Exception as exc:
+        # Fail closed. Never accept access because the database is unavailable.
+        _log_portal_failure("проверка доступа", "база приглашений", exc)
+        return False
 
 
 def _portal_allowed(uid):
-    return bool(PORTAL_ENABLED and uid in PORTAL_ALLOWED_USERS and _is_allowed(uid)
-                and not (uid in ALLOWED_USERS and len(ALLOWED_USERS) > 1))
+    if not PORTAL_ENABLED or not _is_allowed(uid):
+        return False
+    # Keep separation from the old common route database.
+    if uid in ALLOWED_USERS and len(ALLOWED_USERS) > 1:
+        return False
+    return uid in PORTAL_ALLOWED_USERS or _portal_admin(uid) or _portal_has_grant(uid)
 
+
+def _portal_invite_digest(token):
+    return hashlib.sha256(token.encode("ascii")).hexdigest()
+
+
+def _portal_create_invites(issuer, count=1):
+    if not _portal_admin(issuer) or not 1 <= count <= 10:
+        raise PermissionError("Invite unavailable")
+    now = int(time.time())
+    tokens = ["pa_" + secrets.token_urlsafe(24) for _ in range(count)]
+    with closing(_portal_access_connect()) as conn, conn:
+        conn.execute("BEGIN IMMEDIATE")
+        conn.execute("DELETE FROM portal_invites WHERE expires <= ?", (now,))
+        if conn.execute("SELECT COUNT(*) FROM portal_invites").fetchone()[0] + count > PORTAL_INVITE_MAX:
+            raise ValueError("Too many active invites")
+        conn.executemany("INSERT INTO portal_invites(digest,expires,issued_by) VALUES (?,?,?)",
+                         [(_portal_invite_digest(t), now+PORTAL_INVITE_TTL, issuer) for t in tokens])
+    return tokens
+
+
+def _portal_redeem_invite(uid, token):
+    if not PORTAL_ENABLED or not _is_allowed(uid) or not PORTAL_INVITE_RE.fullmatch(token):
+        return False
+    if uid in ALLOWED_USERS and len(ALLOWED_USERS) > 1:
+        return False
+    if _portal_allowed(uid):
+        return True
+    now = int(time.time())
+    # Transaction makes the one-use invitation atomic under concurrent requests.
+    with closing(_portal_access_connect()) as conn, conn:
+        conn.execute("BEGIN IMMEDIATE")
+        conn.execute("DELETE FROM portal_invites WHERE expires <= ?", (now,))
+        if conn.execute("SELECT 1 FROM portal_grants WHERE uid=?", (uid,)).fetchone():
+            return True
+        digest = _portal_invite_digest(token)
+        row = conn.execute("SELECT issued_by FROM portal_invites WHERE digest=? AND expires>?", (digest, now)).fetchone()
+        if row is None or not _portal_admin(row[0]):
+            return False
+        if conn.execute("SELECT COUNT(*) FROM portal_grants").fetchone()[0] >= PORTAL_GRANTS_MAX:
+            return False
+        conn.execute("INSERT INTO portal_grants(uid,granted_at,issued_by) VALUES(?,?,?)", (uid, now, row[0]))
+        conn.execute("DELETE FROM portal_invites WHERE digest=?", (digest,))
+        return True
+
+
+def _portal_revoke_grant(uid):
+    if uid in PORTAL_ALLOWED_USERS or uid in PORTAL_ADMIN_IDS:
+        return False
+    with closing(_portal_access_connect()) as conn, conn:
+        return conn.execute("DELETE FROM portal_grants WHERE uid=?", (uid,)).rowcount > 0
+
+
+def _portal_list_grants():
+    with closing(_portal_access_connect()) as conn:
+        return [r[0] for r in conn.execute("SELECT uid FROM portal_grants ORDER BY granted_at DESC, uid")]
 
 def _portal_vault():
     return portal_sessions.SessionVault(
@@ -1253,6 +1366,8 @@ def _main_keyboard(uid, signed_in=False):
     rows = []
     if _portal_allowed(uid):
         rows.append([MENU_FLIGHT if signed_in else MENU_LOGIN])
+    elif PORTAL_ENABLED and _is_allowed(uid):
+        rows.append([MENU_CONNECT])
     rows.append([MENU_ROUTES, MENU_HELP])
     if _portal_allowed(uid) and signed_in:
         rows.append([MENU_LOGOUT])
@@ -1266,7 +1381,9 @@ async def _portal_reply_menu(update, *, query=None, start=False):
     if not _portal_allowed(uid):
         text = ("Привет! AviaWeather — погода по маршруту.\n"
                 "Отправь разрешённый OFP, скриншоты маршрута или открой сохранённые маршруты."
-                if start else "Портал доступен только допущенным сотрудникам. Обычная погода работает как раньше.")
+                if start else "Для подключения портала нужна одноразовая ссылка-приглашение от администратора. Обычная погода работает как раньше.")
+        if start and PORTAL_ENABLED:
+            text += "\nДля входа на корпоративный портал получи ссылку-приглашение."
         await msg.reply_text(text, reply_markup=_main_keyboard(uid))
         return
     try:
@@ -1566,8 +1683,117 @@ async def _portal_show_consent(update):
 async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     if not _is_allowed(update.effective_user.id if update.effective_user else None):
         return
-    _portal_clear(update.effective_user.id)
+    uid = update.effective_user.id
+    _portal_clear(uid)
+    args = context.args or []
+    if len(args) == 1 and args[0].startswith("pa_"):
+        token = args[0]
+        if _portal_allowed(uid):
+            await update.effective_message.reply_text("Доступ к порталу уже подключён.")
+        else:
+            try:
+                # A new grant must never resurrect cookies left by an earlier grant.
+                async with PORTAL_LOCK:
+                    granted = await asyncio.to_thread(_portal_redeem_invite, uid, token)
+                    if granted:
+                        try:
+                            await asyncio.to_thread(_portal_vault().delete, uid)
+                            PORTAL_REFRESH_DUE.pop(uid, None)
+                        except Exception:
+                            await asyncio.to_thread(_portal_revoke_grant, uid)
+                            raise
+            except Exception as exc:
+                _log_portal_failure("приглашение", "база доступа", exc)
+                granted = False
+            if granted:
+                await update.effective_message.reply_text("Доступ подключён! Теперь можно войти под своей учётной записью портала.")
+            else:
+                await update.effective_message.reply_text("Ссылка недействительна или уже использована. Запроси новую у администратора.")
     await _portal_reply_menu(update, start=True)
+
+
+async def cmd_portal_invite(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    user, msg = update.effective_user, update.effective_message
+    if not user or not msg:
+        return
+    if not _portal_admin(user.id):
+        await msg.reply_text("Создавать приглашения может только администратор.")
+        return
+    _portal_clear(user.id)
+    args = context.args or []
+    try:
+        count = int(args[0]) if args else 1
+        if len(args) > 1 or not 1 <= count <= 10:
+            raise ValueError()
+    except (TypeError, ValueError):
+        await msg.reply_text("Укажи количество ссылок от 1 до 10: /portal_invite 5")
+        return
+    try:
+        username = context.bot.username
+        if not username or not re.fullmatch(r"[A-Za-z0-9_]{5,32}", username):
+            raise RuntimeError("Bot username unavailable")
+        tokens = await asyncio.to_thread(_portal_create_invites, user.id, count)
+    except Exception as exc:
+        _log_portal_failure("создание приглашений", "база доступа", exc)
+        await msg.reply_text("Не удалось создать приглашения. Проверь журнал или попробуй позже.")
+        return
+    links = "\n".join(f"https://t.me/{username}?start={token}" for token in tokens)
+    await msg.reply_text(
+        f"Приглашения ({count} шт.). Каждая ссылка действует 48 часов и только один раз. "
+        "Передавай их лично сотрудникам, которым компания разрешает использовать интеграцию. Не публикуй ссылки в общедоступном чате.\n\n"
+        + links, disable_web_page_preview=True)
+
+
+async def cmd_portal_users(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    user, msg = update.effective_user, update.effective_message
+    if not user or not msg:
+        return
+    if not _portal_admin(user.id):
+        await msg.reply_text("Список доступен только администратору.")
+        return
+    _portal_clear(user.id)
+    try:
+        users = await asyncio.to_thread(_portal_list_grants)
+    except Exception as exc:
+        _log_portal_failure("список доступа", "база приглашений", exc)
+        await msg.reply_text("Не удалось получить список.")
+        return
+    text = f"Подключённых по приглашениям: {len(users)}.\n"
+    if users:
+        text += "Telegram ID (последние 100):\n" + "\n".join(map(str, users[:100]))
+    text += "\n/portal_revoke ID — отменить выданный доступ."
+    await msg.reply_text(text)
+
+
+async def cmd_portal_revoke(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    user, msg = update.effective_user, update.effective_message
+    if not user or not msg:
+        return
+    if not _portal_admin(user.id):
+        await msg.reply_text("Отменять приглашённый доступ может только администратор.")
+        return
+    _portal_clear(user.id)
+    args = context.args or []
+    if len(args) != 1 or not args[0].isdigit() or len(args[0]) > 18:
+        await msg.reply_text("Формат: /portal_revoke 123456")
+        return
+    uid = int(args[0])
+    if uid in PORTAL_ADMIN_IDS or uid in PORTAL_ALLOWED_USERS:
+        await msg.reply_text("Этот ID задан в настройках хостинга. Удали его оттуда, если нужно отключить доступ.")
+        return
+    try:
+        async with PORTAL_LOCK:
+            removed = await asyncio.to_thread(_portal_revoke_grant, uid)
+            PORTAL_REFRESH_DUE.pop(uid, None)
+            _portal_clear(uid)
+            PENDING_ROUTE_CONFIRM.pop(uid, None)
+            await asyncio.to_thread(_portal_vault().delete, uid)
+    except Exception as exc:
+        _log_portal_failure("отмена доступа", "база или сессия", exc)
+        await msg.reply_text("При отмене доступа произошла ошибка. Проверь список /portal_users и журнал.")
+        return
+    await msg.reply_text("Приглашённый доступ и сохранённая сессия удалены." if removed else
+                         "Не найдено выданного доступа для этого ID. Сохранённая сессия удалена.")
 
 
 async def cmd_help(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -1593,6 +1819,8 @@ async def cmd_help(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         "Справочный инструмент, не заменяет официальное метеообеспечение."
     )
     await update.effective_message.reply_text(text + "\n\n/portal — меню портала, /flight — поиск рейса.")
+    if _portal_admin(update.effective_user.id):
+        await update.effective_message.reply_text("/portal_invite [1–10] — создать ссылки сотрудникам\n/portal_users — список подключённых по ссылкам\n/portal_revoke ID — отключить приглашённого пользователя.")
     if had_portal:
         await _portal_reply_menu(update)
 
@@ -2046,6 +2274,8 @@ async def _dispatch_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
         _portal_clear(uid)
         if text == MENU_LOGIN:
             await _portal_show_consent(update)
+        elif text == MENU_CONNECT:
+            await _portal_reply_menu(update)
         elif text == MENU_FLIGHT:
             await _portal_begin_flight(update)
         elif text == MENU_LOGOUT:
@@ -2778,8 +3008,8 @@ def main() -> None:
     if ALLOW_PUBLIC and not ALLOWED_USERS and os.path.exists(route_db.DEFAULT_DB_PATH):
         raise RuntimeError("Укажи ALLOWED_USER_IDS владельца старой базы в .env перед публичным запуском.")
     if PORTAL_ENABLED:
-        if not PORTAL_ALLOWED_USERS:
-            raise RuntimeError("Укажи PORTAL_ALLOWED_USER_IDS для допущенных сотрудников.")
+        if not PORTAL_ALLOWED_USERS and not PORTAL_ADMIN_IDS:
+            raise RuntimeError("Укажи PORTAL_ADMIN_IDS (администратор приглашений) или единственный ALLOWED_USER_IDS.")
         try:
             _portal_vault()
         except Exception:
@@ -2804,6 +3034,9 @@ def main() -> None:
     app.add_error_handler(on_error)
     app.add_handler(TypeHandler(Update, _anti_flood), group=-2)
     app.add_handler(CommandHandler("portal", cmd_portal, filters=filters.ChatType.PRIVATE))
+    app.add_handler(CommandHandler("portal_invite", cmd_portal_invite, filters=filters.ChatType.PRIVATE))
+    app.add_handler(CommandHandler("portal_users", cmd_portal_users, filters=filters.ChatType.PRIVATE))
+    app.add_handler(CommandHandler("portal_revoke", cmd_portal_revoke, filters=filters.ChatType.PRIVATE))
     app.add_handler(CommandHandler("portal_logout", cmd_portal_logout, filters=filters.ChatType.PRIVATE))
     app.add_handler(CommandHandler("flight", cmd_flight, filters=filters.ChatType.PRIVATE))
     app.add_handler(CommandHandler("start", cmd_start,filters=filters.ChatType.PRIVATE))
